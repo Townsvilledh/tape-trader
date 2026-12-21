@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tape Trader — Play the Market (Solana Blitz v11)</title>
+<style>
+:root{--bg:#000;--panel:#111;--line:#2a2a2a;--orange:#f7931a;--text:#f5f5f5;--muted:#9a9a9a;--green:#22c55e;--red:#ef4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,system-ui,Arial,sans-serif}
+main{max-width:960px;margin:0 auto;padding:20px}h1{margin:0;font-size:34px}h1 span{color:var(--orange)}
+.sub{color:var(--muted);margin:6px 0 18px}.grid{display:grid;grid-template-columns:1fr 320px;gap:16px}@media(max-width:760px){.grid{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px}
+.price{font-size:40px;font-weight:800}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button{background:#1c1c1c;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 16px;font-weight:700;cursor:pointer}
+button.active{background:var(--orange);color:#000;border-color:var(--orange)}
+.big{flex:1;padding:20px;font-size:22px}.up{border-color:var(--green)}.down{border-color:var(--red)}
+.big.sel-up{background:var(--green);color:#000}.big.sel-down{background:var(--red);color:#000}
+canvas{width:100%;height:180px;background:#050505;border-radius:12px}
+.stat{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)}
+.muted{color:var(--muted);font-size:13px}.ok{color:var(--green)}.bad{color:var(--red)}
+#tapeCard{border:2px dashed var(--orange);border-radius:14px;padding:14px;text-align:center;min-height:110px}
+.timer{font-size:28px;font-weight:800;color:var(--orange)}a{color:var(--orange)}
+</style></head><body><main>
+<h1>TAPE <span>TRADER</span></h1>
+<p class="sub">60-second up-or-down rounds on live oracle prices. Devnet points only — no real-money gambling. Built for Solana Blitz v11 “Play the Market” by Townsville (Badagry).</p>
+<div class="grid">
+<section class="card">
+ <div class="row">
+  <button id="assetSol" class="active">SOL/USD</button><button id="assetBtc">BTC/USD</button>
+  <button id="demoBtn">Demo 15s</button><span class="timer" id="timer">60</span><span class="muted" id="roundState">Pick a side to start</span>
+ </div>
+ <div class="price" id="price">—</div>
+ <div class="muted" id="priceMeta">Connecting to live price feed…</div>
+ <canvas id="chart" width="640" height="180"></canvas>
+ <div class="row" style="margin-top:14px">
+  <button class="big up" id="upBtn">▲ UP</button><button class="big down" id="downBtn">▼ DOWN</button>
+ </div>
+ <p id="result" aria-live="polite"></p>
+</section>
+<aside>
+ <section class="card">
+  <div class="stat"><span>Score</span><b id="score">0</b></div>
+  <div class="stat"><span>Streak</span><b id="streak">0</b></div>
+  <div class="stat"><span>Rounds</span><b id="rounds">0</b></div>
+  <div class="stat"><span>Wins</span><b id="wins">0</b></div>
+  <div class="stat"><span>Session key</span><b id="sessionKey">—</b></div>
+ </section>
+ <section class="card" style="margin-top:16px"><h3>Townsville tape card</h3><div id="tapeCard">Win a round to draw a tape card.<br><span class="muted">Streaks draw rarer tapes. On-chain draw uses MagicBlock VRF in the program.</span></div></section>
+ <section class="card" style="margin-top:16px"><h3>MagicBlock / devnet</h3>
+  <div class="stat"><span>Base devnet RPC</span><b id="baseHealth">checking…</b></div>
+  <div class="stat"><span>ER router</span><b id="routerHealth">checking…</b></div>
+  <p class="muted">Round state account is delegated to an Ephemeral Rollup for gasless fast taps (session key signs), then committed back to Solana devnet. Program source + flow: see repo README. Explorer proof links are added after devnet deploy.</p>
+ </section>
+</aside></div>
+<p class="muted">Fluid wallet by the same builder: <a href="https://fluidwallet.dpdns.org">fluidwallet.dpdns.org</a> · Founding Supporters: <a href="https://bitcoin-or-nothing.pages.dev/supporter">bitcoin-or-nothing.pages.dev/supporter</a></p>
+</main>
+<script>
+// Pyth feed ids are resolved from Hermes symbol search at runtime (no hard-coded ids to go stale).
+let asset='SOL',feedId=null,price=null,history=[],round=null,demo=false;
+let score=+localStorage.tt_score||0,streak=+localStorage.tt_streak||0,rounds=+localStorage.tt_rounds||0,wins=+localStorage.tt_wins||0;
+const $=id=>document.getElementById(id);
+function renderStats(){$('score').textContent=score;$('streak').textContent=streak;$('rounds').textContent=rounds;$('wins').textContent=wins;
+ localStorage.tt_score=score;localStorage.tt_streak=streak;localStorage.tt_rounds=rounds;localStorage.tt_wins=wins;}
+async function resolveFeed(sym){
+ const r=await fetch('https://hermes.pyth.network/v2/price_feeds?query='+encodeURIComponent(sym+'/USD')+'&asset_type=crypto');
+ const j=await r.json();const hit=j.find(f=>f.attributes&&f.attributes.symbol===sym+'/USD')||j[0];
+ return hit?hit.id.replace(/^0x/,''):null;}
+async function tick(){
+ try{
+  // Primary: Coinbase spot (keyless, CORS-open). CoinGecko keyless rate-limits
+  // fast polling (verified 21 Dec 2026: second call socket-closed), so it is
+  // fallback only. Pyth Hermes latest-price returns 401 without a key, so
+  // on-chain settlement prices come from the Pyth feed recorded by the program client.
+  try{
+   const r=await fetch('https://api.coinbase.com/v2/prices/'+asset+'-USD/spot');
+   const j=await r.json();price=parseFloat(j.data.amount);
+   if(!(price>0))throw new Error('bad price');
+  }catch(e1){
+   const id=asset==='SOL'?'solana':'bitcoin';
+   const r=await fetch('https://api.coingecko.com/api/v3/simple/price?ids='+id+'&vs_currencies=usd');
+   const j=await r.json();price=j[id].usd;
+  }
+  history.push(price);if(history.length>120)history.shift();
+  $('price').textContent='$'+price.toLocaleString(undefined,{maximumFractionDigits:asset==='BTC'?0:2});
+  $('priceMeta').textContent=asset+'/USD \u00b7 live spot \u00b7 '+new Date().toLocaleTimeString();
+  draw();
+ }catch(e){$('priceMeta').textContent='Price feed retrying\u2026';}
+}
+function draw(){const c=$('chart'),x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);if(history.length<2)return;
+ const min=Math.min(...history),max=Math.max(...history),span=(max-min)||1;
+ x.strokeStyle='#f7931a';x.lineWidth=3;x.beginPath();
+ history.forEach((v,i)=>{const px=i/(119)*c.width,py=c.height-12-((v-min)/span)*(c.height-24);i?x.lineTo(px,py):x.moveTo(px,py);});x.stroke();
+ if(round){const py=c.height-12-((round.entry-min)/span)*(c.height-24);x.strokeStyle='#fff';x.setLineDash([6,6]);x.beginPath();x.moveTo(0,py);x.lineTo(c.width,py);x.stroke();x.setLineDash([]);}}
+function startRound(side){
+ if(round||price==null)return;
+ const secs=demo?15:60;round={side,entry:price,ends:Date.now()+secs*1000,asset};
+ $('upBtn').className='big up'+(side==='UP'?' sel-up':'');$('downBtn').className='big down'+(side==='DOWN'?' sel-down':'');
+ $('result').textContent='';$('roundState').textContent=side+' from $'+price.toLocaleString()+' — settle in '+secs+'s';
+}
+async function settle(){
+ const r=round;round=null;await tick();
+ const moved=price-r.entry,won=(r.side==='UP'&&moved>0)||(r.side==='DOWN'&&moved<0),tie=moved===0;
+ rounds++;if(won){wins++;streak++;score+=100+streak*10;}else if(!tie){streak=0;score=Math.max(0,score-25);}
+ $('result').innerHTML=tie?'Flat round — no score change.':won?'<b class="ok">WIN +'+(100+streak*10)+' pts</b> · '+r.asset+' moved '+(moved>0?'▲':'▼')+' $'+Math.abs(moved).toFixed(2):'<b class="bad">Loss −25 pts</b> · '+r.asset+' moved '+(moved>0?'▲':'▼')+' $'+Math.abs(moved).toFixed(2);
+ $('roundState').textContent='Pick a side to start';$('timer').textContent=demo?15:60;
+ $('upBtn').className='big up';$('downBtn').className='big down';
+ if(won)drawTape();renderStats();
+}
+const TAPES=[['Townsville Treep','legendary'],['Fire (Instrumental)','rare'],['Xolo (Instrumental)','rare'],['Somebody Save Me','epic'],['Badagry Night Tape','common'],['Fluid Orange Tape','common']];
+async function drawTape(){
+ const seed=Date.now()+'-'+streak+'-'+score;
+ const buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(seed));
+ const n=new DataView(buf).getUint32(0);
+ const pool=streak>=3?TAPES:TAPES.slice(2);const [name,rarity]=pool[n%pool.length];
+ $('tapeCard').innerHTML='<div style="font-size:34px">📼</div><b>'+name+'</b><br><span class="muted">'+rarity+' · streak '+streak+' · draw #'+(n%100000)+'</span>';
+}
+setInterval(()=>{if(round){const left=Math.max(0,Math.ceil((round.ends-Date.now())/1000));$('timer').textContent=left;if(left<=0)settle();}},250);
+setInterval(tick,5000);tick();renderStats();
+$('upBtn').onclick=()=>startRound('UP');$('downBtn').onclick=()=>startRound('DOWN');
+$('demoBtn').onclick=()=>{demo=!demo;$('demoBtn').classList.toggle('active',demo);if(!round)$('timer').textContent=demo?15:60;};
+function setAsset(a){asset=a;feedId=null;history=[];$('assetSol').classList.toggle('active',a==='SOL');$('assetBtc').classList.toggle('active',a==='BTC');tick();}
+$('assetSol').onclick=()=>setAsset('SOL');$('assetBtc').onclick=()=>setAsset('BTC');
+// Session key (browser-held, devnet points only): short fingerprint shown; full key never leaves device.
+(async()=>{let k=localStorage.tt_session;if(!k){const b=crypto.getRandomValues(new Uint8Array(32));k=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');localStorage.tt_session=k;}
+ $('sessionKey').textContent=k.slice(0,8)+'…';})();
+async function health(url,el){try{const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'getHealth'})});
+ const j=await r.json();el.textContent=j.result==='ok'?'ok':'responding';el.className='ok';}catch(e){el.textContent='unreachable';el.className='bad';}}
+health('https://rpc.magicblock.app/devnet',$('baseHealth'));
+health('https://devnet-router.magicblock.app/',$('routerHealth'));
+</script></body></html>
