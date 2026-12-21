@@ -1,0 +1,14 @@
+[package]
+name = "tape-trader"
+version = "0.1.0"
+description = "Tape Trader - 60s up/down rounds on MagicBlock Ephemeral Rollups (devnet points)"
+edition = "2021"
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "tape_trader"
+[features]
+default = []
+idl-build = ["anchor-lang/idl-build"]
+[dependencies]
+anchor-lang = "0.31.1"
+ephemeral-rollups-sdk = { version = "0.8.0", features = ["anchor"] }
